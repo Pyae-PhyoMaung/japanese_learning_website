@@ -881,20 +881,59 @@ window.JL = (function () {
       return meta.slice();
     });
   }
+  /* cloud upload with silent retries — a single failed attempt used to leave
+     the file on ONE device only (that is how some kanji memory images ended
+     up invisible on every other device) */
+  function cloudUpload(c, id, blob, type, name) {
+    var go = function (n) {
+      fetch(cloudFileUrl(c, id), {
+        method: 'POST',
+        headers: cloudHeaders(c, { 'x-upsert': 'true', 'Content-Type': type || 'application/octet-stream' }),
+        body: blob
+      }).catch(function () {
+        if (n < 3) { setTimeout(function () { go(n + 1); }, 1500 * (n + 1)); }
+        else if (name) { toast(name + ' was saved on this device only — it will not sync.'); }
+      });
+    };
+    go(0);
+  }
+
+  /* self-heal cloud storage (2026-11): some earlier blob uploads failed
+     silently, so those files existed only in this browser's IndexedDB. This
+     pass lists the cloud bucket once, then re-uploads any local blob that is
+     missing there — opening the site once on the device that still has the
+     image repairs it for every device. Runs at most once every 6 hours. */
+  function repairCloudFiles() {
+    try {
+      var last = Number(localStorage.getItem('jl_cloudrepair_at') || '0');
+      if (Date.now() - last < 6 * 60 * 60 * 1000) return;
+      localStorage.setItem('jl_cloudrepair_at', String(Date.now()));
+      cloudCfg().then(function (c) {
+        if (!c) return;
+        return fetch(c.url + '/storage/v1/object/list/' + c.bucket, {
+          method: 'POST',
+          headers: cloudHeaders(c, { 'Content-Type': 'application/json' }),
+          body: JSON.stringify({ prefix: (c.user || 'main') + '/', limit: 1000, offset: 0 })
+        }).then(function (r) { return r.ok ? r.json() : []; }).then(function (list) {
+          var names = {};
+          (list || []).forEach(function (it) { if (it && it.name) names[it.name] = true; });
+          return fop('readonly', function (s) { return s.getAll(); }).then(function (rows) {
+            (rows || []).forEach(function (rec) {
+              if (rec && rec.blob && !rec.trashed && !names[rec.id]) cloudUpload(c, rec.id, rec.blob, rec.type, rec.name);
+            });
+          });
+        });
+      }).catch(function () {});
+    } catch (e) {}
+  }
+
   function filePut(meta, blob) {
     var p = fop('readwrite', function (s) { return s.put({ id: meta.id, name: meta.name, type: meta.type, cat: meta.cat, size: meta.size, added: meta.added, blob: blob }); })
       .then(function () { fileMetaAdd(meta); return meta; })
       .catch(function () { fileMetaAdd(meta); return meta; });
     /* also upload the blob to cloud storage (Supabase) when configured and not too big */
     if (blob && (blob.size || meta.size || 0) <= 40 * 1024 * 1024) {
-      cloudCfg().then(function (c) {
-        if (!c) return;
-        fetch(cloudFileUrl(c, meta.id), {
-          method: 'POST',
-          headers: cloudHeaders(c, { 'x-upsert': 'true', 'Content-Type': meta.type || 'application/octet-stream' }),
-          body: blob
-        }).catch(function () { toast(meta.name + ' was saved on this device only — it will not sync.'); });
-      });
+      cloudCfg().then(function (c) { if (c) cloudUpload(c, meta.id, blob, meta.type, meta.name); });
     }
     return p;
   }
@@ -1338,7 +1377,7 @@ window.JL = (function () {
     esc: esc, shuffle: shuffle, pickN: pickN, toast: toast, norm: norm, download: download,
     speak: speak, ttsSupported: ttsSupported, renderNav: renderNav, ttsBanner: ttsBanner, initRouter: initRouter, initCatToggle: initCatToggle, titleIcons: jlTitleIcons,
     quiz: quiz, flashcards: flashcards, pad: pad,
-    files: { list: filesList, put: filePut, get: fileGet, del: fileDel, cat: fileCat },
+    files: { list: filesList, put: filePut, get: fileGet, del: fileDel, cat: fileCat, repair: repairCloudFiles },
     sync: { push: pushUserData, pull: pullUserData, live: startLiveSync },
     pref: pref, chapters: chapters, chapterTitle: chapterTitle, kimg: { get: kimgGet, set: kimgSet }, mmfix: mmfixValue,
     t: tt, translateNode: translateNode, watchLang: watchLang, lang: { get: langPref, set: setLang },
@@ -1346,4 +1385,4 @@ window.JL = (function () {
     level: level, setLevel: setLevel, byLevel: byLevel, kexVocab: kexVocab, levelBar: mountLevelBar, LEVELS: LEVELS
   };
 })();
-document.addEventListener('DOMContentLoaded', function () { try { document.documentElement.setAttribute('data-lang', langPref()); } catch (e) {} JL.applyTheme(); JL.renderNav(); JL.initRouter(); JL.initCatToggle(); JL.levelBar(); JL.titleIcons(); JL.translateNode(document.body); JL.watchLang(); JL.sync.pull(); JL.sync.live(); });
+document.addEventListener('DOMContentLoaded', function () { try { document.documentElement.setAttribute('data-lang', langPref()); } catch (e) {} JL.applyTheme(); JL.renderNav(); JL.initRouter(); JL.initCatToggle(); JL.levelBar(); JL.titleIcons(); JL.translateNode(document.body); JL.watchLang(); JL.sync.pull(); JL.sync.live(); JL.files.repair(); });
